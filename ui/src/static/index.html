@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supreme Doodle</title>
+<!--BROWSER_SNIPPET-->
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d252c; --mute:#6b7785; --line:#e1e5ea; --ok:#1a7f4b; --bad:#c62828; --accent:#1c6ed5; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 24px; background:#1d252c; color:#fff; font-size:18px; font-weight:600; }
+  header span { font-weight:400; color:#9fb0c0; margin-left:10px; font-size:13px; }
+  main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  .card.wide { grid-column:1 / -1; }
+  h2 { margin:0 0 12px; font-size:15px; }
+  button { font:inherit; padding:7px 14px; border:1px solid var(--accent); background:var(--accent); color:#fff; border-radius:6px; cursor:pointer; }
+  button.secondary { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:wait; }
+  select, input[type=number] { font:inherit; padding:5px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .result { margin-top:10px; padding:10px; background:#f3f5f8; border-radius:6px; font-size:13px; word-break:break-word; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; font-weight:600; color:#fff; background:var(--mute); }
+  .pill.ok { background:var(--ok); } .pill.bad { background:var(--bad); }
+  .mono { font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+  .knob { display:grid; grid-template-columns:130px 1fr 54px; gap:8px; align-items:center; margin:4px 0; }
+  .svc { margin:12px 0 4px; font-weight:600; font-size:13px; }
+  .svc small { font-weight:400; color:var(--mute); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--mute); font-weight:500; }
+  .mute { color:var(--mute); }
+  a { color:var(--accent); }
+  @media (max-width:800px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>Supreme Doodle <span>demo console</span></header>
+<main>
+
+  <section class="card">
+    <h2>Say Hello</h2>
+    <div class="row">
+      <button id="helloBtn">Say Hello</button>
+      <label><input type="number" id="helloN" value="1" min="1" max="50" style="width:60px"> times</label>
+    </div>
+    <div class="mute">Calls <span class="mono">frontend → hello → world | world-ruby</span> from this browser.</div>
+    <div id="helloOut" class="result" hidden></div>
+  </section>
+
+  <section class="card">
+    <h2>Weather lookup</h2>
+    <div class="row">
+      <select id="wImpl"><option value="dotnet">weather (.NET)</option><option value="java">weather-java</option></select>
+      <select id="wStation"><option value="">random station</option></select>
+      <label><input type="checkbox" id="wSlow"> force slow query</label>
+      <button id="wBtn">Get forecast</button>
+    </div>
+    <div class="mute">Hits the weather service directly; its queries show up in database monitoring.</div>
+    <div id="wOut" class="result" hidden></div>
+  </section>
+
+  <section class="card">
+    <h2>Fault injection</h2>
+    <div class="mute">Applies immediately, in memory. Resets when a service restarts.</div>
+    <div id="knobs"></div>
+  </section>
+
+  <section class="card">
+    <h2>Load generator</h2>
+    <div id="lgOff" class="mute" hidden>Load generator not reachable.</div>
+    <div id="lgOn">
+      <div class="row">
+        <span id="lgState" class="pill">?</span>
+        <button id="lgToggle" class="secondary">Start</button>
+      </div>
+      <div class="knob"><label>Interval (ms)</label><input type="range" id="lgSleep" min="100" max="20000" step="100"><span id="lgSleepV" class="mono"></span></div>
+      <div class="svc">Recent loadgen results</div>
+      <table><thead><tr><th>Time</th><th>Status</th><th>ms</th></tr></thead><tbody id="lgRecent"></tbody></table>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>Recent requests <small class="mute">(this browser)</small></h2>
+    <table>
+      <thead><tr><th>Time</th><th>Request</th><th>Status</th><th>Latency</th><th>Path</th><th>Trace</th></tr></thead>
+      <tbody id="recent"></tbody>
+    </table>
+  </section>
+
+</main>
+<script>
+const NR_TRACE_URL = "__NR_TRACE_URL__";   // e.g. https://.../{trace_id}; empty = show ID only
+const $ = id => document.getElementById(id);
+const hex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, "0")).join("");
+const newTraceparent = () => `00-${hex(16)}-${hex(8)}-01`;
+const statusPill = s => `<span class="pill ${s >= 200 && s < 400 ? "ok" : "bad"}">${s || "ERR"}</span>`;
+const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+function traceCell(id) {
+  if (!id) return "";
+  const short = id.slice(0, 8) + "…";
+  const link = NR_TRACE_URL && !NR_TRACE_URL.startsWith("__")
+    ? `<a href="${NR_TRACE_URL.replace("{trace_id}", id)}" target="_blank" rel="noopener">${short}</a>` : `<span>${short}</span>`;
+  return `<span class="mono">${link}</span> <a href="#" onclick="navigator.clipboard.writeText('${id}');return false" title="copy trace id">⧉</a>`;
+}
+
+async function api(path, opts = {}) {
+  const tp = newTraceparent();
+  opts.headers = { ...(opts.headers || {}), traceparent: tp };
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+const recent = [];
+function logRecent(entry) {
+  recent.unshift({ time: new Date().toLocaleTimeString(), ...entry });
+  recent.length = Math.min(recent.length, 30);
+  $("recent").innerHTML = recent.map(e => `<tr><td>${e.time}</td><td>${esc(e.req)}</td><td>${statusPill(e.status)}</td>
+    <td>${e.ms} ms</td><td>${esc(e.path || "")}</td><td>${traceCell(e.traceId)}</td></tr>`).join("");
+}
+
+// ---- Say Hello
+$("helloBtn").onclick = async () => {
+  const btn = $("helloBtn"), n = Math.max(1, Math.min(50, +$("helloN").value || 1));
+  btn.disabled = true;
+  try {
+    for (let i = 0; i < n; i++) {
+      const d = await api("/api/hello");
+      const out = $("helloOut"); out.hidden = false;
+      out.innerHTML = `${statusPill(d.status)} <b>${d.ms} ms</b> · hello path: <b>${esc(d.path)}</b> · world: <b>${esc(d.world)}</b><br>
+        trace ${traceCell(d.traceId)}<div class="mono mute" style="margin-top:6px">${esc(d.body.slice(0, 400))}</div>`;
+      logRecent({ req: "GET frontend", status: d.status, ms: d.ms, path: `${d.path} + ${d.world}`, traceId: d.traceId });
+    }
+  } finally { btn.disabled = false; }
+};
+
+// ---- Weather
+$("wBtn").onclick = async () => {
+  const btn = $("wBtn"); btn.disabled = true;
+  const q = new URLSearchParams({ impl: $("wImpl").value });
+  if ($("wStation").value) q.set("station", $("wStation").value);
+  if ($("wSlow").checked) q.set("slow", "true");
+  try {
+    const d = await api("/api/weather?" + q);
+    const f = Array.isArray(d.body) ? d.body[0] : null;
+    const out = $("wOut"); out.hidden = false;
+    out.innerHTML = f
+      ? `${statusPill(d.status)} <b>${d.ms} ms</b> · <b>${esc(f.city)}</b> (${esc(f.station)}): ${f.temperatureC}°C / ${f.temperatureF}°F, ${esc(f.summary)}<br>
+         now ${f.currentC}°C · 24h low ${f.low24hC}° / high ${f.high24hC}° · trace ${traceCell(d.traceId)}`
+      : `${statusPill(d.status)} <b>${d.ms} ms</b> ${esc(typeof d.body === "string" ? d.body : JSON.stringify(d.body))}`;
+    logRecent({ req: `GET ${d.impl}${$("wSlow").checked ? " (slow)" : ""}`, status: d.status, ms: d.ms, path: f ? f.station : "", traceId: d.traceId });
+  } finally { btn.disabled = false; }
+};
+fetch("/api/stations").then(r => r.json()).then(list =>
+  list.forEach(s => $("wStation").insertAdjacentHTML("beforeend", `<option>${s}</option>`)));
+
+// ---- Fault injection
+const KNOBS = {
+  hello:          [["ERROR_THRESH", "Error % (500s)", 0, 100, 1], ["WEATHER_THRESH", "Weather call %", 0, 100, 1], ["TURBO_SLEEP", "Hello sleep (s)", 0, 30, 0.5]],
+  frontend:       [["RUBY_WORLD", "world-ruby %", 0, 100, 1]],
+  weather:        [["SLOW_QUERY_PCT", "Slow query %", 0, 100, 1], ["REPORT_LOCK_PCT", "Report lock %", 0, 100, 1]],
+  "weather-java": [["SLOW_QUERY_PCT", "Slow query %", 0, 100, 1], ["REPORT_LOCK_PCT", "Report lock %", 0, 100, 1]],
+};
+async function loadKnobs() {
+  const cfg = await api("/api/config");
+  $("knobs").innerHTML = "";
+  for (const [svc, knobs] of Object.entries(KNOBS)) {
+    const cur = cfg[svc];
+    const box = document.createElement("div");
+    box.innerHTML = `<div class="svc">${svc} ${cur ? "" : "<small>(not reachable)</small>"}</div>`;
+    if (cur) knobs.forEach(([key, label, min, max, step]) => {
+      const row = document.createElement("div"); row.className = "knob";
+      row.innerHTML = `<label>${label}</label><input type="range" min="${min}" max="${max}" step="${step}" value="${cur[key]}"><span class="mono">${cur[key]}</span>`;
+      const input = row.querySelector("input"), val = row.querySelector("span");
+      input.oninput = () => val.textContent = input.value;
+      input.onchange = () => api(`/api/config/${svc}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [key]: +input.value }) });
+      box.appendChild(row);
+    });
+    $("knobs").appendChild(box);
+  }
+}
+loadKnobs();
+
+// ---- Load generator
+let lg = null;
+const lgPost = body => api("/api/loadgen", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(renderLg);
+function renderLg(s) {
+  lg = s; $("lgOff").hidden = !!s; $("lgOn").hidden = !s;
+  if (!s) return;
+  $("lgState").textContent = s.running ? "running" : "stopped";
+  $("lgState").className = "pill " + (s.running ? "ok" : "");
+  $("lgToggle").textContent = s.running ? "Stop" : "Start";
+  if (document.activeElement !== $("lgSleep")) { $("lgSleep").value = s.SLEEP_TIME; $("lgSleepV").textContent = s.SLEEP_TIME; }
+  $("lgRecent").innerHTML = [...s.recent].reverse().slice(0, 8).map(r => `<tr><td>${r.time}</td><td>${statusPill(r.status)}</td><td>${r.ms}</td></tr>`).join("");
+}
+$("lgToggle").onclick = () => lgPost({ running: !lg.running });
+$("lgSleep").oninput = () => $("lgSleepV").textContent = $("lgSleep").value;
+$("lgSleep").onchange = () => lgPost({ SLEEP_TIME: +$("lgSleep").value });
+const pollLg = () => fetch("/api/loadgen").then(r => r.json()).then(renderLg).catch(() => renderLg(null));
+pollLg(); setInterval(pollLg, 3000);
+</script>
+</body>
+</html>
